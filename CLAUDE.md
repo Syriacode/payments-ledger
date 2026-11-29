@@ -16,9 +16,19 @@ go vet ./...
 gofmt -l .
 ```
 
+- Postgres: docker compose up -d (port 5434)
+
+## Learning Go
+
+- I know Python well and I'm new to Go.
+- Explain each Go feature the first time it appears, compared with Python, in one or two sentences.
+- When one fits, point to its row in section 3 of GUIDE.md (G1–G20), e.g. "(G9)".
+- When I ask for a hint, give one hint only.
+
 ## Plan
 
 - `GUIDE.md` holds the step-by-step plan once it's added.
+- GUIDE.md: Nov 29 payments ledger
 
 ## Environment
 
