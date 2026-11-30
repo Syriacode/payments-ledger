@@ -17,6 +17,7 @@ gofmt -l .
 ```
 
 - Postgres: docker compose up -d (port 5434)
+- Never edit a test to make it pass; the race tests are the specification.
 
 ## Learning Go
 
