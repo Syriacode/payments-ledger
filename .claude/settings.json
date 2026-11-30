@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__ledgerdb__list_objects",
+      "mcp__ledgerdb__get_object_details",
+      "mcp__ledgerdb__execute_sql"
+    ]
+  }
+}
