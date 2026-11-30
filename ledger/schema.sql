@@ -9,11 +9,15 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 
 CREATE TABLE IF NOT EXISTS transfers (
-    id           BIGSERIAL PRIMARY KEY,
-    from_account BIGINT NOT NULL REFERENCES accounts (id),
-    to_account   BIGINT NOT NULL REFERENCES accounts (id),
-    amount       BIGINT NOT NULL CHECK (amount > 0),
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              BIGSERIAL PRIMARY KEY,
+    -- UNIQUE: one key can make only one transfer, even when requests race.
+    idempotency_key TEXT NOT NULL UNIQUE,
+    -- Fingerprint of the request, to spot a key reused for a different payment.
+    request_hash    TEXT NOT NULL,
+    from_account    BIGINT NOT NULL REFERENCES accounts (id),
+    to_account      BIGINT NOT NULL REFERENCES accounts (id),
+    amount          BIGINT NOT NULL CHECK (amount > 0),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS entries (

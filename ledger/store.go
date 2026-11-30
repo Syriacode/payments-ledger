@@ -2,7 +2,9 @@ package ledger
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed" // needed for the //go:embed line below
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -24,6 +26,10 @@ var (
 	ErrInsufficientFunds = errors.New("insufficient funds")
 	// ErrNameTaken means another account already has this name.
 	ErrNameTaken = errors.New("an account with that name already exists")
+	// ErrMissingKey means a transfer was asked for without an idempotency key.
+	ErrMissingKey = errors.New("an idempotency key is required")
+	// ErrKeyReused means the key already belongs to a different request.
+	ErrKeyReused = errors.New("idempotency key was already used for a different request")
 )
 
 // Account is one account in the ledger.
@@ -38,6 +44,15 @@ type Transfer struct {
 	From   int64 `json:"from"`
 	To     int64 `json:"to"`
 	Amount int64 `json:"amount"`
+	// Replayed is true when an earlier request with the same key made this
+	// transfer, so this call moved no money.
+	Replayed bool `json:"replayed"`
+}
+
+// RequestHash is a fingerprint of what a transfer request asks for.
+func RequestHash(req TransferRequest) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%d", req.From, req.To, req.Amount)))
+	return hex.EncodeToString(sum[:])
 }
 
 // Store keeps the ledger in Postgres.
@@ -97,12 +112,19 @@ func (s *Store) Balance(ctx context.Context, accountID int64) (int64, error) {
 
 // Transfer moves money between two accounts in one database transaction:
 // the transfer and both of its entries are written, or nothing is.
-func (s *Store) Transfer(ctx context.Context, req TransferRequest) (Transfer, error) {
+//
+// key identifies one intended payment. Calling again with the same key and
+// request returns the first transfer, marked Replayed, and moves no money.
+func (s *Store) Transfer(ctx context.Context, key string, req TransferRequest) (Transfer, error) {
 	// Bad input is refused before it reaches the database.
+	if key == "" {
+		return Transfer{}, ErrMissingKey
+	}
 	entries, err := NewEntries(req)
 	if err != nil {
 		return Transfer{}, err
 	}
+	hash := RequestHash(req)
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -137,8 +159,25 @@ func (s *Store) Transfer(ctx context.Context, req TransferRequest) (Transfer, er
 		return Transfer{}, ErrAccountNotFound
 	}
 
+	// Step 2: claim the key by inserting the transfer row. If the key is taken,
+	// no row comes back. This must happen before the balance check, so a retry
+	// gets its transfer back even when the money is already spent.
+	t := Transfer{From: req.From, To: req.To, Amount: req.Amount}
+	err = tx.QueryRow(ctx,
+		`INSERT INTO transfers (idempotency_key, request_hash, from_account, to_account, amount)
+		 VALUES ($1, $2, $3, $4, $5)
+		 ON CONFLICT (idempotency_key) DO NOTHING
+		 RETURNING id`,
+		key, hash, req.From, req.To, req.Amount).Scan(&t.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return replay(ctx, tx, key, hash)
+	}
+	if err != nil {
+		return Transfer{}, fmt.Errorf("insert transfer: %w", err)
+	}
+
 	// Step 3: the sender must have enough. Only "external" may go negative.
-	// (Step 2, the idempotency key, comes later.)
+	// Returning here also rolls back the transfer row from step 2.
 	if !allowNegative[req.From] {
 		var balance int64
 		err := tx.QueryRow(ctx,
@@ -152,14 +191,7 @@ func (s *Store) Transfer(ctx context.Context, req TransferRequest) (Transfer, er
 		}
 	}
 
-	// Step 4: the transfer row, then its two entries.
-	t := Transfer{From: req.From, To: req.To, Amount: req.Amount}
-	err = tx.QueryRow(ctx,
-		`INSERT INTO transfers (from_account, to_account, amount) VALUES ($1, $2, $3) RETURNING id`,
-		req.From, req.To, req.Amount).Scan(&t.ID)
-	if err != nil {
-		return Transfer{}, fmt.Errorf("insert transfer: %w", err)
-	}
+	// Step 4: the two entries.
 	for _, e := range entries {
 		_, err := tx.Exec(ctx,
 			`INSERT INTO entries (transfer_id, account_id, amount) VALUES ($1, $2, $3)`,
@@ -172,4 +204,23 @@ func (s *Store) Transfer(ctx context.Context, req TransferRequest) (Transfer, er
 	// COMMIT: only now can other connections see any of it. If it fails, the
 	// error is returned and the caller must ignore t.
 	return t, tx.Commit(ctx)
+}
+
+// replay returns the transfer already stored under key, or ErrKeyReused if it
+// was made for a different request. It writes nothing.
+func replay(ctx context.Context, tx pgx.Tx, key, hash string) (Transfer, error) {
+	t := Transfer{Replayed: true}
+	var storedHash string
+	err := tx.QueryRow(ctx,
+		`SELECT id, from_account, to_account, amount, request_hash
+		   FROM transfers
+		  WHERE idempotency_key = $1`,
+		key).Scan(&t.ID, &t.From, &t.To, &t.Amount, &storedHash)
+	if err != nil {
+		return Transfer{}, fmt.Errorf("replay transfer: %w", err)
+	}
+	if storedHash != hash {
+		return Transfer{}, ErrKeyReused
+	}
+	return t, nil
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,7 +93,7 @@ func checkBalance(t *testing.T, s *Store, name string, id, want int64) {
 // transfer makes a transfer that must succeed.
 func transfer(t *testing.T, s *Store, from, to, amount int64) Transfer {
 	t.Helper()
-	got, err := s.Transfer(t.Context(), TransferRequest{From: from, To: to, Amount: amount})
+	got, err := s.Transfer(t.Context(), newKey(t), TransferRequest{From: from, To: to, Amount: amount})
 	if err != nil {
 		t.Fatalf("transfer %d from %d to %d: %v", amount, from, to, err)
 	}
@@ -122,7 +124,7 @@ func TestOverdraftIsRejectedAndNothingIsWritten(t *testing.T) {
 	alice := newAccount(t, s, "alice")
 	bob := newAccount(t, s, "bob")
 
-	_, err := s.Transfer(t.Context(), TransferRequest{From: alice, To: bob, Amount: 2500})
+	_, err := s.Transfer(t.Context(), newKey(t), TransferRequest{From: alice, To: bob, Amount: 2500})
 	if !errors.Is(err, ErrInsufficientFunds) {
 		t.Fatalf("error = %v, want %v", err, ErrInsufficientFunds)
 	}
@@ -153,7 +155,7 @@ func TestUnknownAccount(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := s.Transfer(t.Context(), TransferRequest{From: tc.from, To: tc.to, Amount: 2500})
+			_, err := s.Transfer(t.Context(), newKey(t), TransferRequest{From: tc.from, To: tc.to, Amount: 2500})
 			if !errors.Is(err, ErrAccountNotFound) {
 				t.Errorf("error = %v, want %v", err, ErrAccountNotFound)
 			}
@@ -207,4 +209,173 @@ func TestEveryTransferBalancesToZero(t *testing.T) {
 	if total != 0 {
 		t.Errorf("all entries add up to %d, want 0", total)
 	}
+}
+
+// keyCounter keeps keys unique even when two are made at the same clock reading.
+var keyCounter atomic.Int64
+
+// newKey makes an idempotency key no other test or earlier run has used.
+func newKey(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf("key-%s-%d-%d", t.Name(), time.Now().UnixNano(), keyCounter.Add(1))
+}
+
+// transferAtOnce starts one Transfer of req per key, all at the same moment,
+// and returns each call's result and error in the same order as keys.
+func transferAtOnce(t *testing.T, s *Store, keys []string, req TransferRequest) ([]Transfer, []error) {
+	t.Helper()
+	results := make([]Transfer, len(keys))
+	errs := make([]error, len(keys))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range len(keys) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start // wait here until every goroutine has been created
+			// Each goroutine writes only its own slot i.
+			results[i], errs[i] = s.Transfer(t.Context(), keys[i], req)
+		}()
+	}
+	close(start) // go
+	wg.Wait()
+	return results, errs
+}
+
+func TestSameKeyTwiceMovesMoneyOnce(t *testing.T) {
+	s := testStore(t)
+	alice := newAccount(t, s, "alice")
+	bob := newAccount(t, s, "bob")
+	transfer(t, s, externalID(t, s), alice, 10000)
+	key := newKey(t)
+	req := TransferRequest{From: alice, To: bob, Amount: 2500}
+
+	first, err := s.Transfer(t.Context(), key, req)
+	if err != nil {
+		t.Fatalf("first transfer: %v", err)
+	}
+	second, err := s.Transfer(t.Context(), key, req)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+
+	if first.Replayed {
+		t.Errorf("first call: Replayed = true, want false")
+	}
+	if !second.Replayed {
+		t.Errorf("retry: Replayed = false, want true")
+	}
+	want := first
+	want.Replayed = true
+	if second != want {
+		t.Errorf("retry returned %+v, want %+v", second, want)
+	}
+	checkBalance(t, s, "alice", alice, 7500)
+	checkBalance(t, s, "bob", bob, 2500)
+}
+
+func TestSameKeyDifferentRequestIsRefused(t *testing.T) {
+	s := testStore(t)
+	alice := newAccount(t, s, "alice")
+	bob := newAccount(t, s, "bob")
+	transfer(t, s, externalID(t, s), alice, 10000)
+	key := newKey(t)
+
+	_, err := s.Transfer(t.Context(), key, TransferRequest{From: alice, To: bob, Amount: 2500})
+	if err != nil {
+		t.Fatalf("first transfer: %v", err)
+	}
+	// 9000 is also more than alice has left, so getting ErrKeyReused shows the
+	// key is checked before the balance.
+	_, err = s.Transfer(t.Context(), key, TransferRequest{From: alice, To: bob, Amount: 9000})
+	if !errors.Is(err, ErrKeyReused) {
+		t.Errorf("error = %v, want %v", err, ErrKeyReused)
+	}
+	checkBalance(t, s, "alice", alice, 7500)
+	checkBalance(t, s, "bob", bob, 2500)
+}
+
+func TestEmptyKeyIsRefused(t *testing.T) {
+	s := testStore(t)
+	alice := newAccount(t, s, "alice")
+	bob := newAccount(t, s, "bob")
+	transfer(t, s, externalID(t, s), alice, 10000)
+
+	_, err := s.Transfer(t.Context(), "", TransferRequest{From: alice, To: bob, Amount: 2500})
+	if !errors.Is(err, ErrMissingKey) {
+		t.Errorf("error = %v, want %v", err, ErrMissingKey)
+	}
+	checkBalance(t, s, "alice", alice, 10000)
+	checkBalance(t, s, "bob", bob, 0)
+}
+
+func TestConcurrentRetriesMoveMoneyOnce(t *testing.T) {
+	s := testStore(t)
+	alice := newAccount(t, s, "alice")
+	bob := newAccount(t, s, "bob")
+	transfer(t, s, externalID(t, s), alice, 10000)
+
+	// Ten goroutines, one key, one request.
+	key := newKey(t)
+	keys := make([]string, 10)
+	for i := range keys {
+		keys[i] = key
+	}
+	results, errs := transferAtOnce(t, s, keys, TransferRequest{From: alice, To: bob, Amount: 2500})
+
+	made := 0
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if !results[i].Replayed {
+			made++
+		}
+		if results[i].ID != results[0].ID {
+			t.Errorf("call %d got transfer %d, want %d", i, results[i].ID, results[0].ID)
+		}
+	}
+	if made != 1 {
+		t.Errorf("%d calls made a new transfer, want 1", made)
+	}
+	var rows int
+	err := s.pool.QueryRow(t.Context(),
+		`SELECT COUNT(*) FROM transfers WHERE idempotency_key = $1`, key).Scan(&rows)
+	if err != nil {
+		t.Fatalf("count transfers: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("%d transfer rows have the key, want 1", rows)
+	}
+	checkBalance(t, s, "alice", alice, 7500)
+	checkBalance(t, s, "bob", bob, 2500)
+}
+
+func TestConcurrentSpendingCannotOverdraw(t *testing.T) {
+	s := testStore(t)
+	alice := newAccount(t, s, "alice")
+	bob := newAccount(t, s, "bob")
+	transfer(t, s, externalID(t, s), alice, 5000)
+
+	// Twenty different payments of 1000, but alice can only afford five.
+	keys := make([]string, 20)
+	for i := range keys {
+		keys[i] = newKey(t)
+	}
+	_, errs := transferAtOnce(t, s, keys, TransferRequest{From: alice, To: bob, Amount: 1000})
+
+	succeeded := 0
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			succeeded++
+		case !errors.Is(err, ErrInsufficientFunds):
+			t.Errorf("call %d: error = %v, want %v", i, err, ErrInsufficientFunds)
+		}
+	}
+	if succeeded != 5 {
+		t.Errorf("%d transfers succeeded, want 5", succeeded)
+	}
+	checkBalance(t, s, "alice", alice, 0)
+	checkBalance(t, s, "bob", bob, 5000)
 }
